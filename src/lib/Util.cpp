@@ -1,10 +1,20 @@
 #include "../include/Util.hpp"
+#include "Port.hpp"
+#include "SVF-LLVM/BasicTypes.h"
+#include "SVF-LLVM/LLVMModule.h"
+#include "SVFIR/SVFValue.h"
+#include "llvm/Support/TypeSize.h"
 #include <algorithm>
+#include <llvm/IR/Value.h>
 
 llvm::cl::opt<std::string> SpecifyInput(
     "SpecifyInput",
     llvm::cl::desc("specify input such as indirect calls or global variables"),
     llvm::cl::init(""));
+
+static llvm::cl::opt<bool> LegacyForkShortcuts(
+    "legacy-fork-shortcuts", llvm::cl::init(false),
+    llvm::cl::desc("Use the evaluated eKCFI fork's struct shortcut keys"));
 
 int baseNum = DEFCONFIG;
 
@@ -86,7 +96,7 @@ void getBlockedNodes(SVFIR *pag) {
 
   // llvm.compiler.used
   const auto LCU = pag->getGNode(4);
-  if (LCU->hasValue() && LCU->getValue()->hasName() &&
+  if (LCU->hasValue() && fromSVFValueToLLVMValue<Value>(LCU->getValue())->hasName() &&
       LCU->getValueName() == "llvm.compiler.used") {
     BlockedNodes.insert(4);
   }
@@ -100,7 +110,7 @@ void getBlockedNodes(SVFIR *pag) {
     if (!SVFCallee) {
       continue;
     }
-    auto callee = SVFCallee->getLLVMFun();
+    auto callee = fromSVFValueToLLVMValue<Function>(SVFCallee);
     Callees[callee]++;
     CalleeNodes[callee].insert(CallEdge->getDstID());
   }
@@ -122,7 +132,7 @@ void getBlockedNodes(SVFIR *pag) {
     if (!SVFCallee) {
       continue;
     }
-    auto callee = SVFCallee->getLLVMFun();
+    auto callee = fromSVFValueToLLVMValue<Function>(SVFCallee);
     Rets[callee]++;
     RetNodes[callee].insert(RetEdge->getSrcID());
   }
@@ -223,11 +233,13 @@ string printType(const Type *val) {
 
 bool deAnonymous = false;
 string getStructName(StructType *sttype) {
-  auto origin_name = sttype->getStructName().str();
+  // LLVM 16 disallows querying the name of a literal type.
+  auto origin_name = sttype->isLiteral() ? "" : sttype->getStructName().str();
   if (origin_name.find(".anon.") != string::npos) {
-    const auto fieldNum = SymbolTableInfo::SymbolInfo()
-                              ->getStructInfoIter(sttype)
-                              ->second->getNumOfFlattenFields();
+    // const auto fieldNum = SymbolTableInfo::SymbolInfo()
+    //                           ->getStructInfoIter(sttype)
+    //                           ->second->getNumOfFlattenFields();
+    const auto fieldNum = LLVMModuleSet::getLLVMModuleSet()->getSVFType(sttype)->getTypeInfo()->getNumOfFlattenFields();
     auto stsize = LLVMUtil::getTypeSizeInBytes(sttype);
     return to_string(fieldNum) + "," + to_string(stsize);
   }
@@ -245,16 +257,13 @@ string getStructName(StructType *sttype) {
       return origin_name.substr(0, origin_name.rfind('.'));
     }
   }
-  if (deAnonymous) {
-    if (deAnonymousStructs.find(sttype) != deAnonymousStructs.end()) {
-      return deAnonymousStructs[sttype];
-    } else {
-      const auto fieldNum = SymbolTableInfo::SymbolInfo()
-                                ->getStructInfoIter(sttype)
-                                ->second->getNumOfFlattenFields();
-      auto stsize = LLVMUtil::getTypeSizeInBytes(sttype);
-      return to_string(fieldNum) + "," + to_string(stsize);
-    }
+  if (deAnonymous && (!LegacyForkShortcuts || sttype->isLiteral())) {
+    auto it = deAnonymousStructs.find(sttype);
+    if (it != deAnonymousStructs.end())
+      return it->second;
+    auto fields = LLVMModuleSet::getLLVMModuleSet()->getSVFType(sttype)
+                      ->getTypeInfo()->getNumOfFlattenFields();
+    return to_string(fields) + "," + to_string(LLVMUtil::getTypeSizeInBytes(sttype));
   }
   return "";
 }
@@ -290,10 +299,11 @@ bool checkIfAddrTaken(SVFIR *pag, PAGNode *node) {
 
 void addSVFAddrFuncs(SVFModule *svfModule, SVFIR *pag) {
   for (auto F : *svfModule) {
-    auto funcnode = pag->getGNode(pag->getValueNode(F->getLLVMFun()));
+    const Function *llvmFun = fromSVFValueToLLVMValue<Function>(F);
+    auto funcnode = pag->getGNode(pag->getValueNode(F));
     addrvisited.clear();
     if (checkIfAddrTaken(pag, funcnode)) {
-      type2funcs[printType(F->getLLVMFun()->getType())].insert(F->getLLVMFun());
+      type2funcs[printType(llvmFun->getType())].insert(const_cast<Function *>(llvmFun));
     }
   }
 }
@@ -320,16 +330,16 @@ void handleAnonymousStruct(SVFModule *svfModule, SVFIR *pag) {
   for (auto ii = svfModule->global_begin(), ie = svfModule->global_end();
        ii != ie; ii++) {
     auto gv = *ii;
-    if (auto gvtype = ifPointToStruct(gv->getType())) {
+    if (auto gvtype = ifPointToStruct(fromSVFTypeToLLVMType(gv->getType()))) {
       if (getStructName(gvtype) == "") {
-        AnonymousTypeGVs[gvtype].insert(gv);
+        AnonymousTypeGVs[gvtype].insert(const_cast<GlobalVariable *>(fromSVFValueToLLVMValue<GlobalVariable>(gv)));
       }
     }
   }
   for (auto edge : pag->getSVFStmtSet(PAGEdge::Copy)) {
     if (edge->getSrcNode()->getType() && edge->getDstNode()->getType()) {
-      auto srcType = ifPointToStruct(edge->getSrcNode()->getType());
-      auto dstType = ifPointToStruct(edge->getDstNode()->getType());
+      auto srcType = ifPointToStruct(fromSVFTypeToLLVMType(edge->getSrcNode()->getType()));
+      auto dstType = ifPointToStruct(fromSVFTypeToLLVMType(edge->getDstNode()->getType()));
       if (srcType && dstType && (srcType != dstType)) {
         if (AnonymousTypeGVs.find(srcType) != AnonymousTypeGVs.end()) {
           if (getStructName(dstType) != "") {
@@ -347,7 +357,7 @@ void handleAnonymousStruct(SVFModule *svfModule, SVFIR *pag) {
   }
   for (auto const edge : pag->getSVFStmtSet(PAGEdge::Gep)) {
     const auto gepstmt = dyn_cast<GepStmt>(edge);
-    if (auto callinst = dyn_cast<CallInst>(edge->getValue())) {
+    if (auto callinst = fromSVFValueToLLVMValue<CallInst>(edge->getValue())) {
       if (callinst->getCalledFunction()->getName().find("memset") ==
           string::npos) {
         if (callinst->arg_size() >= 2) {
@@ -412,7 +422,7 @@ long regularStructVisit(StructType *sttype, s32_t idx, PAGEdge *gep) {
   // ret byteoffset
   long ret = 0;
   const auto stinfo =
-      SymbolTableInfo::SymbolInfo()->getStructInfoIter(sttype)->second;
+      LLVMModuleSet::getLLVMModuleSet()->getSVFType(sttype)->getTypeInfo();
   u32_t lastOriginalType = 0;
   for (auto i = 0; i <= idx; i++) {
     if (stinfo->getOriginalElemType(i)) {
@@ -422,23 +432,71 @@ long regularStructVisit(StructType *sttype, s32_t idx, PAGEdge *gep) {
   // Cumulate previous byteoffset
   for (auto i = 0; i < lastOriginalType; i++) {
     if (stinfo->getOriginalElemType(i)) {
-      auto rtype = const_cast<Type *>(stinfo->getOriginalElemType(i));
+      auto rtype = const_cast<Type *>(fromSVFTypeToLLVMType(stinfo->getOriginalElemType(i)));
       ret += LLVMUtil::getTypeSizeInBytes(rtype);
     }
   }
   // Check if completed
   if (idx - lastOriginalType >= 0) {
     auto embType = stinfo->getOriginalElemType(lastOriginalType);
-    while (embType && embType->isArrayTy()) {
-      embType = embType->getArrayElementType();
+    auto llvmType = fromSVFTypeToLLVMType(embType);
+    while (llvmType && llvmType->isArrayTy()) {
+      llvmType = (llvmType)->getArrayElementType();
     }
-    if (embType && embType->isStructTy()) {
+    if (llvmType && llvmType->isStructTy()) {
       ret += regularStructVisit(
-          const_cast<StructType *>(dyn_cast<StructType>(embType)),
+          const_cast<StructType *>(dyn_cast<StructType>(llvmType)),
           idx - lastOriginalType, gep);
     }
   }
-  const auto stname = getStructName(sttype);
+  auto stname = getStructName(sttype);
+
+    if(LegacyForkShortcuts && sttype->isLiteral()){
+      auto getCStructNameFromGV = [](const GlobalVariable *GV) -> std::string {
+        SmallVector<DIGlobalVariableExpression*, 1> GVs;
+        GV->getDebugInfo(GVs);
+        if (GVs.empty()) return {};
+        const DIType *DT = GVs.front()->getVariable()->getType();
+        while (auto *Der = dyn_cast<DIDerivedType>(DT)) DT = Der->getBaseType();
+        if (auto *C = dyn_cast<DICompositeType>(DT)) {
+          string cname=C->getName().str();
+          size_t pos = cname.rfind('.');
+
+          if (pos != std::string::npos)
+            cname.erase(pos);
+
+          if(C->getTag() == dwarf::DW_TAG_structure_type)
+            return "struct."+ cname;
+
+          else if(C->getTag() == dwarf::DW_TAG_union_type)
+            return "union."+ cname;
+
+          else
+            return cname;
+        }
+        return {};
+      };
+
+      if (const llvm::Value *V = fromSVFValueToLLVMValue<const llvm::Value>(gep->getValue())) {
+        // We want the base pointer of the GEP, then strip casts and find the global.
+        const Value *Base = V;
+        if (auto *GEP = dyn_cast<GEPOperator>(V)) {
+          Base = GEP->getPointerOperand();
+        } else if (auto *I = dyn_cast<GetElementPtrInst>(V)) {
+          Base = I->getPointerOperand();
+        }
+
+        Base = Base->stripPointerCasts();
+
+        if (auto *GV = dyn_cast<GlobalVariable>(Base)) {
+          std::string cname = getCStructNameFromGV(GV);
+          if (!cname.empty())
+            stname = "struct."+cname;
+        }
+
+      }
+    }
+
   if (stname != "") {
     typebasedShortcuts[stname][ret].insert(gep);
     reverseShortcuts[gep][ret].insert(stname);
@@ -497,7 +555,7 @@ StructType *gotStructSrc(PAGNode *node,
     return nullptr;
   }
   for (auto nxt : node->getIncomingEdges(PAGEdge::Copy)) {
-    if (auto nxtType = nxt->getSrcNode()->getType()) {
+    if (auto nxtType = fromSVFTypeToLLVMType(nxt->getSrcNode()->getType())) {
       if (nxtType->isPointerTy() && nxtType->getNumContainedTypes() > 0) {
         auto elemType = nxtType->getPointerElementType();
         while (elemType->isArrayTy()) {
@@ -520,24 +578,24 @@ void collectByteoffset(SVFIR *pag) {
   for (auto const edge : pag->getSVFStmtSet(PAGEdge::Gep)) {
     gepIn[edge->getDstNode()] = edge;
     const auto gepstmt = dyn_cast<GepStmt>(edge);
-    if (auto callinst = dyn_cast<CallInst>(edge->getValue())) {
+    if (auto callinst = fromSVFValueToLLVMValue<CallInst>(edge->getValue())) {
       if (callinst->getCalledFunction()->getName().find("memset") ==
           string::npos) {
         unordered_set<PAGNode *> visitedNodes;
         if (auto sttype = gotStructSrc(edge->getSrcNode(), visitedNodes)) {
           gep2byteoffset[edge] =
-              regularStructVisit(sttype, gepstmt->getConstantFieldIdx(), edge);
+              regularStructVisit(sttype, gepstmt->getConstantStructFldIdx(), edge);
         } else {
           if (!gepstmt->isVariantFieldGep() && gepstmt->isConstantOffset() &&
               edge->getSrcNode()->getOutgoingEdges(PAGEdge::Gep).size() < 20) {
-            gep2byteoffset[edge] = gepstmt->getConstantFieldIdx();
+            gep2byteoffset[edge] = gepstmt->getConstantStructFldIdx();
           } else {
             variantGep.insert(edge);
           }
         }
       }
     } else {
-      if (auto type = edge->getSrcNode()->getType()) {
+      if (auto type = fromSVFTypeToLLVMType(edge->getSrcNode()->getType())) {
         if (type->isPointerTy() && type->getNumContainedTypes() > 0) {
           auto elemType = type->getPointerElementType();
           while (elemType && elemType->isArrayTy()) {
@@ -556,7 +614,7 @@ void collectByteoffset(SVFIR *pag) {
                 } else {
                   gep2byteoffset[edge] =
                       varStructVisit(const_cast<GEPOperator *>(
-                          dyn_cast<GEPOperator>(edge->getValue())));
+                          dyn_cast<GEPOperator>(fromSVFValueToLLVMValue<Value>(edge->getValue()))));
                 }
               } else {
                 assert(false && "no ther case 1");
@@ -569,14 +627,14 @@ void collectByteoffset(SVFIR *pag) {
               } else if (elemType->isStructTy()) {
                 gep2byteoffset[edge] =
                     regularStructVisit(dyn_cast<StructType>(elemType),
-                                       gepstmt->getConstantFieldIdx(), edge);
+                                       gepstmt->getConstantStructFldIdx(), edge);
               } else {
                 assert(false && "no other case 2");
               }
             }
           }
         } else {
-          errs() << printVal(edge->getValue()) << "\n";
+          errs() << printVal(fromSVFValueToLLVMValue<Value>(edge->getValue())) << "\n";
         }
       }
     }
@@ -589,43 +647,45 @@ void processCastSites(SVFIR *pag, SVFModule *mod) {
   for (auto edge : pag->getSVFStmtSet(SVFStmt::Copy)) {
     if (edge->getSrcNode()->getType() != edge->getDstNode()->getType()) {
       if (edge->getSrcNode()->getType()) {
-        if (auto sttype = ifPointToStruct(edge->getSrcNode()->getType())) {
+        if (auto sttype = ifPointToStruct(fromSVFTypeToLLVMType(edge->getSrcNode()->getType()))) {
           castSites[getStructName(sttype)].insert(edge);
         }
       }
       if (edge->getDstNode()->getType()) {
-        if (auto sttype = ifPointToStruct(edge->getDstNode()->getType())) {
+        if (auto sttype = ifPointToStruct(fromSVFTypeToLLVMType(edge->getDstNode()->getType()))) {
           castSites[getStructName(sttype)].insert(edge);
         }
       }
     }
   }
   for (auto func : *mod) {
-    auto llvmfunc = func->getLLVMFun();
+    auto llvmfunc = fromSVFValueToLLVMValue<Function>(func);
     for (auto &bb : *llvmfunc) {
       for (auto &inst : bb) {
         if (auto call = dyn_cast<CallInst>(&inst)) {
           if (call->getCalledFunction() &&
               call->getCalledFunction()->getName().contains("llvm.memcpy")) {
-            Value *Dst = call->getArgOperand(0); // i8*
+            // Value *Dst = call->getArgOperand(0); // i8*
+            const SVFValue *Dst = fromLLVMValueToSVFValue<SVFValue>(call->getArgOperand(0));
             string dststr = "dst";
             auto dst_pg = pag->getGNode(pag->getValueNode(Dst));
             SVFStmt *dst_cast = nullptr;
             for (auto dst_dst : dst_pg->getIncomingEdges(SVFStmt::Copy)) {
               if (auto sttype =
-                      ifPointToStruct(dst_dst->getSrcNode()->getType())) {
+                      ifPointToStruct(fromSVFTypeToLLVMType(dst_dst->getSrcNode()->getType()))) {
                 dststr = getStructName(sttype);
                 dst_cast = dst_dst;
                 break;
               }
             }
-            Value *Src = call->getArgOperand(1); // i8*
+            // Value *Src = call->getArgOperand(1); // i8*
+            const SVFValue *Src = fromLLVMValueToSVFValue<SVFValue>(call->getArgOperand(1));
             string srcstr = "src";
             auto src_pg = pag->getGNode(pag->getValueNode(Src));
             SVFStmt *src_cast = nullptr;
             for (auto src_src : src_pg->getIncomingEdges(SVFStmt::Copy)) {
               if (auto sttype =
-                      ifPointToStruct(src_src->getSrcNode()->getType())) {
+                      ifPointToStruct(fromSVFTypeToLLVMType(src_src->getSrcNode()->getType()))) {
                 srcstr = getStructName(sttype);
                 src_cast = src_src;
                 break;
@@ -646,14 +706,15 @@ void readCallGraph(string filename, SVFModule *mod, SVFIR *pag) {
   unordered_map<string, CallInst *> callinstsmap;
   unordered_map<string, Function *> funcsmap;
   for (auto func : *mod) {
-    auto llvmfunc = func->getLLVMFun();
+    auto llvmfunc = fromSVFValueToLLVMValue<Function>(func);
     string funcname = llvmfunc->getName().str();
-    funcsmap[funcname] = llvmfunc;
+    funcsmap[funcname] = const_cast<Function *>(llvmfunc);
     for (auto &bb : *llvmfunc) {
       for (auto &inst : bb) {
         if (auto callinst = dyn_cast<CallInst>(&inst)) {
           if (callinst->isIndirectCall()) {
-            callinstsmap[to_string(pag->getValueNode(callinst))] = callinst;
+            callinstsmap[to_string(pag->getValueNode(fromLLVMValueToSVFValue<SVFValue>(callinst)))] = const_cast<CallInst *>(callinst);
+
           }
         }
       }
@@ -676,9 +737,9 @@ void readCallGraph(string filename, SVFModule *mod, SVFIR *pag) {
 
 void setupDependence(SVFIR *pag, SVFModule *mod) {
   for (auto func : *mod) {
-    auto llvmfunc = func->getLLVMFun();
+    auto llvmfunc = fromSVFValueToLLVMValue<Function>(func);
     for (auto &arg : llvmfunc->args()) {
-      if (auto pagnodenum = pag->getValueNode(&arg)) {
+      if (auto pagnodenum = pag->getValueNode(fromLLVMValueToSVFValue<SVFValue>(&arg))) {
         if (BlockedNodes.find(pagnodenum) == BlockedNodes.end()) {
           Param2Funcs[pagnodenum] = llvmfunc;
         }
@@ -690,9 +751,9 @@ void setupDependence(SVFIR *pag, SVFModule *mod) {
           if (callinst->isIndirectCall()) {
             for (int i = 0; i < callinst->arg_size(); i++) {
               auto arg = callinst->getArgOperand(i);
-              if (auto pagnodenum = pag->getValueNode(arg)) {
+              if (auto pagnodenum = pag->getValueNode(fromLLVMValueToSVFValue<SVFValue>(arg))) {
                 if (BlockedNodes.find(pagnodenum) == BlockedNodes.end()) {
-                  Arg2iCalls[pagnodenum] = callinst;
+                  Arg2iCalls[pagnodenum] = const_cast<CallInst *>(callinst);
                 }
               }
             }
@@ -710,11 +771,11 @@ void setupCallGraph(SVFIR *_pag) {
       if (argsize == callee->arg_size()) {
         for (unsigned int i = 0; i < argsize; i++) {
           if (_pag->hasValueNode(
-                  callinst.first->getArgOperand(i)->stripPointerCasts()) &&
-              _pag->hasValueNode(callee->getArg(i))) {
+                  fromLLVMValueToSVFValue<SVFValue>(callinst.first->getArgOperand(i)->stripPointerCasts())) &&
+              _pag->hasValueNode(fromLLVMValueToSVFValue<SVFValue>(callee->getArg(i)))) {
             const auto real = _pag->getValueNode(
-                callinst.first->getArgOperand(i)->stripPointerCasts());
-            const auto formal = _pag->getValueNode(callee->getArg(i));
+                fromLLVMValueToSVFValue<SVFValue>(callinst.first->getArgOperand(i)->stripPointerCasts()));
+            const auto formal = _pag->getValueNode(fromLLVMValueToSVFValue<SVFValue>(callee->getArg(i)));
             Real2Formal[real].insert(formal);
             Formal2Real[formal].insert(real);
             for (auto &bb : *callee) {
@@ -723,9 +784,9 @@ void setupCallGraph(SVFIR *_pag) {
                   if (retinst->getNumOperands() != 0 &&
                       callee->getReturnType()->isPointerTy()) {
                     const auto retval =
-                        _pag->getValueNode(retinst->getReturnValue());
-                    Ret2Call[retval].insert(_pag->getValueNode(callinst.first));
-                    Call2Ret[_pag->getValueNode(callinst.first)].insert(retval);
+                        _pag->getValueNode(fromLLVMValueToSVFValue<SVFValue>(retinst->getReturnValue()));
+                    Ret2Call[retval].insert(_pag->getValueNode(fromLLVMValueToSVFValue<SVFValue>(callinst.first)));
+                    Call2Ret[_pag->getValueNode(fromLLVMValueToSVFValue<SVFValue>(callinst.first))].insert(retval);
                   }
                 }
               }
@@ -743,22 +804,21 @@ void setupCallGraph(SVFIR *_pag) {
 
 bool checkTwoTypes(
     Type *src, Type *dst,
-    unordered_map<const Type *, unordered_set<const Type *>> &castmap) {
-  if (src == dst) {
+    const unordered_map<const Type *, unordered_set<const Type *>> &castmap) {
+  if (src == dst)
     return true;
-  } else if (src != nullptr && dst != nullptr &&
-             castmap[src].find(dst) != castmap[src].end()) {
-    return true;
-  }
-  return false;
+  if (!src || !dst)
+    return false;
+  auto it = castmap.find(src);
+  return it != castmap.end() && it->second.count(dst);
 }
 
 unordered_map<const Type *, unordered_set<const Type *>> castmap;
 
 void processCastMap(SVFIR *pag) {
   for (auto edge : pag->getSVFStmtSet(PAGEdge::Copy)) {
-    if (auto srcType = edge->getSrcNode()->getType()) {
-      if (auto dstType = edge->getDstNode()->getType()) {
+    if (auto srcType = fromSVFTypeToLLVMType(edge->getSrcNode()->getType())) {
+      if (auto dstType = fromSVFTypeToLLVMType(edge->getDstNode()->getType())) {
         if (srcType != dstType) {
           castmap[srcType].insert(dstType);
           castmap[dstType].insert(srcType);

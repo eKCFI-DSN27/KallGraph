@@ -56,6 +56,34 @@ build/bin/KallGraph @src/sample_input/bc.list -OutputDir=src/sample_output/ -Thr
 
 The output callgraph is at /path/to/OutputDir/callgraph
 
+The eKCFI LLVM 16 port also writes `ekcfi-final.jsonl` in the timestamped
+run directory before logging `[analysis done]` for a whole-program run.
+It serializes the final graph, not a second analysis. Each record identifies
+the call by bitcode module, IR function, and zero-based block/instruction
+indices; `site` is the debug file:line and `type` the optional KCFI operand.
+Each target has its IR name, module and definition location (`null` without
+debug info). An external declaration uses the definition selected by **this
+SVF run**, not a new symbol search or a claim about the final linker binding.
+When multiple raw targets resolve to one `Function`, `occurrences` is their
+count (otherwise one); `declarations`
+identifies each resolved declaration's original name and module. Unbound
+declarations and functions from the external model are marked as errors
+for binary projection, not treated as kernel functions. The original
+name-only `callgraph<N>` files remain available. Neither record order nor
+target order denotes a preference. The footer counts instructions and
+**raw** edges, before grouping.
+
+The port defaults to the authors' struct shortcut rule: named struct/union,
+then the original anonymous-type fallback. LLVM 16 literal structs have no
+name. `-legacy-fork-shortcuts` selects the evaluated fork's additional
+debug-derived shortcut keys (including its double prefixes) and its narrower
+fallback. Use the saved outputs for historical
+comparisons; neither setting fixes SVF's multi-module symbol selection.
+Worker queries now read the cast and shortcut tables without inserting empty
+entries. This prevents a worker race, not variation in SVF's earlier choice
+of multi-module definitions. Even `-ThreadNum=1` is not a reproducibility
+guarantee; archive the raw graph used for a comparison.
+
 Please cite the following research paper:
 ```
 @inproceedings{li2025redefining,

@@ -5,8 +5,8 @@
 #define DEFCONFIG 20
 #define ALLYESCONFIG 50
 
-#include "SVF-FE/LLVMUtil.h"
-#include "SVF-FE/SVFIRBuilder.h"
+#include "SVF-LLVM/LLVMUtil.h"
+#include "SVF-LLVM/SVFIRBuilder.h"
 #include <fstream>
 #include <string>
 
@@ -121,7 +121,7 @@ void setupCallGraph(SVFIR *_pag);
 
 bool checkTwoTypes(
     Type *src, Type *dst,
-    unordered_map<const Type *, unordered_set<const Type *>> &castmap);
+    const unordered_map<const Type *, unordered_set<const Type *>> &castmap);
 
 void processCastMap(SVFIR *pag);
 

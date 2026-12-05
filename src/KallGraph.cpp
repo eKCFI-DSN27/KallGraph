@@ -1,19 +1,24 @@
-#include "SVF-FE/SVFIRBuilder.h"
+#include "SVF-LLVM/BasicTypes.h"
+#include "SVF-LLVM/SVFIRBuilder.h"
+#include "SVFIR/SVFValue.h"
 #include "WPA/Andersen.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Verifier.h"
+#include "llvm/Support/JSON.h"
 #include "llvm/Support/PrettyStackTrace.h"
 #include "llvm/Support/Signals.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/SystemUtils.h"
 
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <llvm/Support/Casting.h>
 #include <string>
 #include <sys/resource.h>
 #include <thread>
@@ -23,6 +28,7 @@
 
 #include "include/KallGraphAlgo.hpp"
 #include "include/Util.hpp"
+#include "include/Port.hpp"
 
 using namespace llvm;
 using namespace SVF;
@@ -71,23 +77,22 @@ void createOutputFolder() {
   oss << std::put_time(std::localtime(&now_time), "%Y%m%d_%H%M%S");
   std::filesystem::path outputPath =
       std::filesystem::path(OutputDir.getValue()) / oss.str();
-  try {
-    std::filesystem::create_directories(outputPath);
-    std::cout << "Created output folder: " << outputPath << std::endl;
-  } catch (const std::filesystem::filesystem_error &e) {
-    std::cerr << "Error creating folder: " << e.what() << std::endl;
-  }
+  std::error_code ec;
+  if (!std::filesystem::create_directories(outputPath, ec))
+    report_fatal_error(Twine(outputPath.string()) + ": " +
+                       (ec ? ec.message() : "run directory already exists"));
+  std::cout << "Created output folder: " << outputPath << std::endl;
   OutputDir = outputPath.string();
 }
 
 unordered_set<CallInst *> callinsts;
 void getAllicalls(SVFModule *M) {
   for (auto func : *M) {
-    for (auto &bb : *(func->getLLVMFun())) {
+    for (auto &bb : *(fromSVFValueToLLVMValue<Function>(func))) {
       for (auto &inst : bb) {
         if (auto callins = dyn_cast<CallInst>(&inst)) {
           if (callins->isIndirectCall()) {
-            callinsts.insert(callins);
+            callinsts.insert(const_cast<CallInst *>(callins));
           }
         }
       }
@@ -120,7 +125,7 @@ void processTraces(SVFIR *pag) {
       }
     }
     for (auto icall : callinsts) {
-      if (traceNodes.find(pag->getValueNode(icall->getCalledOperand())) !=
+      if (traceNodes.find(pag->getValueNode(fromLLVMValueToSVFValue<SVFValue>(icall->getCalledOperand()))) !=
           traceNodes.end()) {
         traceiCalls.insert(icall);
       }
@@ -129,10 +134,9 @@ void processTraces(SVFIR *pag) {
 }
 
 void processTraceIcalls(const CallInst *icall, LocalMaps &maps) {
-  if (type2funcs.find(printType(icall->getCalledOperand()->getType())) !=
-      type2funcs.end()) {
-    for (auto func :
-         type2funcs[printType(icall->getCalledOperand()->getType())]) {
+  auto it = type2funcs.find(printType(icall->getCalledOperand()->getType()));
+  if (it != type2funcs.end()) {
+    for (auto func : it->second) {
       maps.localcallgraph[icall].insert(func);
     }
   }
@@ -142,8 +146,8 @@ void processSELinuxhooks(SVFIR *pag, SVFModule *svfmod) {
   GlobalVariable *selinuxhooks = nullptr;
   for (auto ii = svfmod->global_begin(), ie = svfmod->global_end(); ii != ie;
        ii++) {
-    if ((*ii)->getName().str() == "selinux_hooks") {
-      selinuxhooks = *ii;
+    if ((*ii)->getName() == "selinux_hooks") {
+      selinuxhooks = const_cast<GlobalVariable *>(fromSVFValueToLLVMValue<GlobalVariable>(*ii));
     }
   }
   if (selinuxhooks == nullptr) {
@@ -158,28 +162,26 @@ void processSELinuxhooks(SVFIR *pag, SVFModule *svfmod) {
     }
   }
   for (auto icall : callinsts) {
-    if (SELinuxNodes.find(pag->getValueNode(icall->getCalledOperand())) !=
+    if (SELinuxNodes.find(pag->getValueNode(fromLLVMValueToSVFValue<SVFValue>(icall->getCalledOperand()))) !=
         SELinuxNodes.end()) {
       SELinuxicalls.insert(icall);
     }
   }
-  for (auto edge : pag->getGNode(pag->getValueNode(selinuxhooks))
+  for (auto edge : pag->getGNode(pag->getValueNode(fromLLVMValueToSVFValue<SVFValue>(selinuxhooks)))
                        ->getOutgoingEdges(PAGEdge::Gep)) {
     for (auto storein : edge->getDstNode()->getIncomingEdges(PAGEdge::Store)) {
-      if (storein->getSrcNode()->hasValue() &&
-          isa<Function>(storein->getSrcNode()->getValue())) {
-        SELinuxfuncs.insert(
-            dyn_cast<Function>(storein->getSrcNode()->getValue()));
+      if (storein->getSrcNode()->hasValue()) {
+        if (auto *f = fromSVFValueToLLVMValue<Function>(storein->getSrcNode()->getValue()))
+          SELinuxfuncs.insert(f);
       }
     }
   }
 }
 
 void processSELinuxIcalls(const CallInst *icall, LocalMaps &maps) {
-  if (type2funcs.find(printType(icall->getCalledOperand()->getType())) !=
-      type2funcs.end()) {
-    for (auto func :
-         type2funcs[printType(icall->getCalledOperand()->getType())]) {
+  auto it = type2funcs.find(printType(icall->getCalledOperand()->getType()));
+  if (it != type2funcs.end()) {
+    for (auto func : it->second) {
       if (SELinuxfuncs.find(func) != SELinuxfuncs.end()) {
         maps.localcallgraph[icall].insert(func);
       }
@@ -201,7 +203,7 @@ unordered_set<CallInst *> *getSpecifyInput(SVFModule *svfmod) {
   }
   auto ret = new unordered_set<CallInst *>();
   for (auto func : *svfmod) {
-    for (auto &bb : *(func->getLLVMFun())) {
+    for (auto &bb : *(fromSVFValueToLLVMValue<Function>(func))) {
       for (auto &inst : bb) {
         if (auto icall = dyn_cast<CallInst>(&inst)) {
           if (icall->isIndirectCall()) {
@@ -209,7 +211,7 @@ unordered_set<CallInst *> *getSpecifyInput(SVFModule *svfmod) {
               auto path = dbginfo->getFilename().str() + ":" +
                           to_string(dbginfo->getLine());
               if (icalls.find(path) != icalls.end()) {
-                ret->insert(icall);
+                ret->insert(const_cast<CallInst *>(icall));
                 found_icalls.insert(path);
               }
             }
@@ -234,7 +236,7 @@ Algo *performAnalysis(Value *gv, SVFIR *pag) {
   }
   PNwithOffset firstLayer(0, true);
   unias->HistoryAwareStack.push(firstLayer);
-  auto pgnode = pag->getGNode(pag->getValueNode(gv));
+  auto pgnode = pag->getGNode(pag->getValueNode(fromLLVMValueToSVFValue<SVFValue>(gv)));
   unias->taskNode = pgnode;
   unias->ComputeAlias(pgnode, true);
   return unias;
@@ -246,7 +248,7 @@ void eachThread(SVFIR *pag, TaskContext &task) {
   if (auto dbginfo = icall->getDebugLoc()) {
     path = dbginfo->getFilename().str() + ":" + to_string(dbginfo->getLine());
   }
-  cout << pag->getValueNode(icall->getCalledOperand()->stripPointerCasts())
+  cout << pag->getValueNode(fromLLVMValueToSVFValue<SVFValue>(icall->getCalledOperand()->stripPointerCasts()))
        << " " << path << "\n";
   if (traceiCalls.find(icall) != traceiCalls.end()) {
     processTraceIcalls(icall, task.local);
@@ -257,8 +259,8 @@ void eachThread(SVFIR *pag, TaskContext &task) {
         performAnalysis(icall->getCalledOperand()->stripPointerCasts(), pag);
     for (auto alias : res->Aliases[0]) {
       if (alias->hasValue()) {
-        if (auto func = dyn_cast<Function>(alias->getValue())) {
-          if (alias->getId() == pag->getValueNode(func) &&
+        if (auto func = fromSVFValueToLLVMValue<Function>(alias->getValue())) {
+          if (alias->getId() == pag->getValueNode(fromLLVMValueToSVFValue<SVFValue>(func)) &&
               icall->arg_size() == func->arg_size()) {
             if (checkIfMatch(icall, func)) {
               if (task.local.localcallgraph.find(icall) ==
@@ -427,15 +429,85 @@ void printCallGraph(string filename) {
   ofstream fout(filename);
   for (auto icall : callgraph) {
     auto dbginfo = icall.first->getDebugLoc();
-    string output = dbginfo->getFilename().str() + ":" +
-                    to_string(dbginfo->getLine()) + "\n" +
-                    to_string(icall.second.size()) + "\n";
+    string site = dbginfo ? dbginfo->getFilename().str() + ":" +
+                                to_string(dbginfo->getLine()) : "??:0";
+    string output = site + "\n" + to_string(icall.second.size()) + "\n";
     for (auto func : icall.second) {
       output += func->getName().str() + "\n";
     }
     fout << output << endl;
     fout << endl << flush;
   }
+}
+
+static json::Value sourceLine(const DIFile *file, unsigned line) {
+  if (!file || file->getFilename().empty() || !line)
+    return nullptr;
+  auto path = std::filesystem::path(file->getDirectory().str()) /
+              file->getFilename().str();
+  return path.lexically_normal().string() + ":" + to_string(line);
+}
+
+// Export the identities already chosen by the solver, after its last round.
+static void writeQualifiedGraph(const string &filename, const vector<string> &moduleNames) {
+  const unordered_set<string> inputs(moduleNames.begin(), moduleNames.end());
+  const auto *modules = LLVMModuleSet::getLLVMModuleSet();
+  std::error_code ec;
+  raw_fd_ostream out(filename, ec);
+  if (ec)
+    report_fatal_error(Twine(filename) + ": " + ec.message());
+  for (const auto &[call, funcs] : callgraph) {
+    const auto loc = call->getDebugLoc();
+    json::Object record;
+    record["site"] = loc ? sourceLine(loc->getFile(), loc.getLine()) : nullptr;
+    record["module"] = call->getModule()->getModuleIdentifier();
+    record["function"] = call->getFunction()->getName();
+    const BasicBlock *bb = call->getParent();
+    record["block"] = std::distance(call->getFunction()->begin(), bb->getIterator());
+    record["instruction"] = std::distance(bb->begin(), call->getIterator());
+    record["type"] = nullptr;
+    if (auto bundle = call->getOperandBundle("kcfi"))
+      if (bundle->Inputs.size() == 1)
+        if (auto *id = dyn_cast<ConstantInt>(bundle->Inputs.front()))
+          record["type"] = id->getZExtValue();
+    map<const Function *, vector<const Function *>> origins;
+    for (const Function *raw : funcs) {
+      const Function *f = raw->isDeclaration() && modules->hasDefinition(raw)
+                              ? modules->getDefinition(raw) : raw;
+      origins[f].push_back(raw);
+    }
+    json::Array targets;
+    for (const auto &[f, raw] : origins) {
+      json::Object target;
+      target["name"] = f->getName();
+      target["module"] = f->getParent()->getModuleIdentifier();
+      target["sloc"] = nullptr;
+      if (!inputs.count(f->getParent()->getModuleIdentifier()))
+        target["error"] = "external_model";
+      else if (f->isDeclaration())
+        target["error"] = "declaration";
+      else if (auto *sp = f->getSubprogram())
+        target["sloc"] = sourceLine(sp->getFile(), sp->getLine());
+      if (raw.size() > 1)
+        target["occurrences"] = raw.size();
+      json::Array decls;
+      for (const Function *decl : raw) {
+        if (decl != f)
+          decls.push_back(json::Object{{"name", decl->getName()},
+                                       {"module", decl->getParent()->getModuleIdentifier()}});
+      }
+      if (!decls.empty())
+        target["declarations"] = std::move(decls);
+      targets.push_back(std::move(target));
+    }
+    record["targets"] = std::move(targets);
+    out << json::Value(std::move(record)) << '\n';
+  }
+  out << json::Value(json::Object{{"records", callgraph.size()},
+                                  {"edges", getCallGraphSizeSum()}}) << '\n';
+  out.close();
+  if (out.has_error())
+    report_fatal_error(Twine("writing ") + filename + ": " + out.error().message());
 }
 
 int main(int argc, char **argv) {
@@ -450,11 +522,11 @@ int main(int argc, char **argv) {
 
   SVFModule *svfModule =
       LLVMModuleSet::getLLVMModuleSet()->buildSVFModule(moduleNameVec);
-  svfModule->buildSymbolTableInfo();
+  // svfModule->buildSymbolTableInfo();
 
   ofstream fout(OutputDir + "/log");
-  SVFIRBuilder builder;
-  SVFIR *pag = builder.build(svfModule);
+  SVFIRBuilder builder(svfModule);
+  SVFIR *pag = builder.build();
   errs() << "pag built!\n";
   log_time("pag built", fout);
   baseNum = (moduleNameVec.size() > THRESHOLD) ? ALLYESCONFIG : DEFCONFIG;
@@ -503,6 +575,8 @@ int main(int argc, char **argv) {
     analysis(svfModule, pag, tasks);
     new_callgraph_size = getCallGraphSizeSum();
   }
+  if (SpecifyInput.empty())
+    writeQualifiedGraph(OutputDir + "/ekcfi-final.jsonl", moduleNameVec);
   log_time("analysis done", fout);
   fout.close();
   return 0;

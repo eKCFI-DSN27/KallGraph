@@ -1,16 +1,14 @@
 #include "../include/KallGraphAlgo.hpp"
+#include "../include/Port.hpp"
 
 bool Algo::ifValidForTypebasedShortcut(PAGEdge *edge, u32_t threshold) {
   if (edge->getSrcNode()->getType()) {
-    if (auto sttype = ifPointToStruct(edge->getSrcNode()->getType())) {
-      auto offset = gep2byteoffset[edge];
-      if (typebasedShortcuts.find(getStructName(sttype)) !=
-              typebasedShortcuts.end() &&
-          typebasedShortcuts[getStructName(sttype)].find(offset) !=
-              typebasedShortcuts[getStructName(sttype)].end() &&
-          typebasedShortcuts[getStructName(sttype)][offset].size() <
-              threshold) {
-        return true;
+    if (auto sttype = ifPointToStruct(fromSVFTypeToLLVMType(edge->getSrcNode()->getType()))) {
+      auto offset = gep2byteoffset.find(edge);
+      auto type = typebasedShortcuts.find(getStructName(sttype));
+      if (offset != gep2byteoffset.end() && type != typebasedShortcuts.end()) {
+        auto targets = type->second.find(offset->second);
+        return targets != type->second.end() && targets->second.size() < threshold;
       }
     }
   }
@@ -19,10 +17,9 @@ bool Algo::ifValidForTypebasedShortcut(PAGEdge *edge, u32_t threshold) {
 
 bool Algo::ifValidForCastSiteShortcut(PAGEdge *edge, u32_t threshold) {
   if (edge->getSrcNode()->getType()) {
-    if (auto sttype = ifPointToStruct(edge->getSrcNode()->getType())) {
-      if (castSites[getStructName(sttype)].size() < threshold) {
-        return true;
-      }
+    if (auto sttype = ifPointToStruct(fromSVFTypeToLLVMType(edge->getSrcNode()->getType()))) {
+      auto casts = castSites.find(getStructName(sttype));
+      return (casts == castSites.end() ? 0 : casts->second.size()) < threshold;
     }
   }
   return false;
@@ -114,22 +111,22 @@ void Algo::ComputeAlias(PAGNode *cur, bool state) {
       }
     }
 
-    if (selectOut.find(cur->getId()) != selectOut.end()) {
-      for (auto edge : selectOut[cur->getId()]) {
+    if (auto it = selectOut.find(cur->getId()); it != selectOut.end()) {
+      for (auto edge : it->second) {
         for (auto dst : edge.second) {
           Prop(pag->getGNode(dst), edge.first, false, nullptr);
         }
       }
     }
-    if (phiOut.find(cur->getId()) != phiOut.end()) {
-      for (auto edge : phiOut[cur->getId()]) {
+    if (auto it = phiOut.find(cur->getId()); it != phiOut.end()) {
+      for (auto edge : it->second) {
         for (auto dst : edge.second) {
           Prop(pag->getGNode(dst), edge.first, false, nullptr);
         }
       }
     }
-    if (Real2Formal.find(cur->getId()) != Real2Formal.end()) {
-      for (auto formal : Real2Formal[cur->getId()]) {
+    if (auto it = Real2Formal.find(cur->getId()); it != Real2Formal.end()) {
+      for (auto formal : it->second) {
         Prop(pag->getGNode(formal), nullptr, false, cur);
       }
     }
@@ -144,8 +141,8 @@ void Algo::ComputeAlias(PAGNode *cur, bool state) {
       }
     }
 
-    if (Ret2Call.find(cur->getId()) != Ret2Call.end()) {
-      for (auto callsite : Ret2Call[cur->getId()]) {
+    if (auto it = Ret2Call.find(cur->getId()); it != Ret2Call.end()) {
+      for (auto callsite : it->second) {
         Prop(pag->getGNode(callsite), nullptr, false, pag->getGNode(callsite));
       }
     }
@@ -167,22 +164,22 @@ void Algo::ComputeAlias(PAGNode *cur, bool state) {
         Prop(edge->getSrcNode(), edge, true, nullptr);
       }
     }
-    if (selectIn.find(cur->getId()) != selectIn.end()) {
-      for (auto edge : selectIn[cur->getId()]) {
+    if (auto it = selectIn.find(cur->getId()); it != selectIn.end()) {
+      for (auto edge : it->second) {
         for (auto src : edge.second) {
           Prop(pag->getGNode(src), edge.first, true, nullptr);
         }
       }
     }
-    if (phiIn.find(cur->getId()) != phiIn.end()) {
-      for (auto edge : phiIn[cur->getId()]) {
+    if (auto it = phiIn.find(cur->getId()); it != phiIn.end()) {
+      for (auto edge : it->second) {
         for (auto src : edge.second) {
           Prop(pag->getGNode(src), edge.first, true, nullptr);
         }
       }
     }
-    if (Formal2Real.find(cur->getId()) != Formal2Real.end()) {
-      for (auto real : Formal2Real[cur->getId()]) {
+    if (auto it = Formal2Real.find(cur->getId()); it != Formal2Real.end()) {
+      for (auto real : it->second) {
         Prop(pag->getGNode(real), nullptr, true, pag->getGNode(real));
       }
     }
@@ -196,8 +193,8 @@ void Algo::ComputeAlias(PAGNode *cur, bool state) {
         Prop(edge->getSrcNode(), edge, true, nullptr);
       }
     }
-    if (Call2Ret.find(cur->getId()) != Call2Ret.end()) {
-      for (auto ret : Call2Ret[cur->getId()]) {
+    if (auto it = Call2Ret.find(cur->getId()); it != Call2Ret.end()) {
+      for (auto ret : it->second) {
         Prop(pag->getGNode(ret), nullptr, true, cur);
       }
     }
@@ -254,28 +251,24 @@ void Algo::ComputeAlias(PAGNode *cur, bool state) {
         auto &topItem = HistoryAwareStack.top();
         if (variantGep.find(edge) != variantGep.end()) {
           Prop(edge->getSrcNode(), edge, true, nullptr);
-        } else if (gep2byteoffset.find(edge) != gep2byteoffset.end()) {
+        } else if (auto pos = gep2byteoffset.find(edge); pos != gep2byteoffset.end()) {
           // Consider taking shortcut?
           bool alltaked = false;
-          const auto offset = gep2byteoffset[edge];
+          const auto offset = pos->second;
           if (!taken && ifValidForTypebasedShortcut(edge, baseNum * baseNum)) {
             taken = true;
             unordered_set<PAGNode *> visitedShortcuts;
-            auto sttype = ifPointToStruct(edge->getSrcNode()->getType());
+            auto sttype = ifPointToStruct(fromSVFTypeToLLVMType(edge->getSrcNode()->getType()));
             const auto stname = getStructName(sttype);
-            if (typebasedShortcuts.find(stname) != typebasedShortcuts.end() &&
-                typebasedShortcuts[stname].find(offset) !=
-                    typebasedShortcuts[stname].end()) {
-              for (auto dstShort : typebasedShortcuts[stname][offset]) {
-                Prop(dstShort->getDstNode(), dstShort, false, nullptr);
-                visitedShortcuts.insert(dstShort->getDstNode());
-              }
+            // ifValidForTypebasedShortcut already checked both keys.
+            for (auto dstShort : typebasedShortcuts.at(stname).at(offset)) {
+              Prop(dstShort->getDstNode(), dstShort, false, nullptr);
+              visitedShortcuts.insert(dstShort->getDstNode());
             }
 
-            if (additionalShortcuts.find(stname) != additionalShortcuts.end() &&
-                additionalShortcuts[stname].find(offset) !=
-                    additionalShortcuts[stname].end()) {
-              for (auto dstSet : additionalShortcuts[stname][offset]) {
+            if (auto it = additionalShortcuts.find(stname);
+                it != additionalShortcuts.end() && it->second.count(offset)) {
+              for (auto dstSet : it->second.at(offset)) {
                 for (auto dstShort : *dstSet) {
                   if (visitedShortcuts.insert(dstShort->getDstNode()).second) {
                     Prop(dstShort->getDstNode(), dstShort, false, nullptr);
@@ -285,12 +278,12 @@ void Algo::ComputeAlias(PAGNode *cur, bool state) {
             }
 
             if (ifValidForCastSiteShortcut(edge, baseNum * baseNum)) {
-              if (castSites.find(stname) != castSites.end()) {
-                for (auto dstCast : castSites[stname]) {
+              if (auto it = castSites.find(stname); it != castSites.end()) {
+                for (auto dstCast : it->second) {
                   bool needVisitDst = false;
                   bool needVisitSrc = false;
                   if (auto castSrcTy = dstCast->getSrcNode()->getType()) {
-                    if (auto castSrcSt = ifPointToStruct(castSrcTy)) {
+                    if (auto castSrcSt = ifPointToStruct(fromSVFTypeToLLVMType(castSrcTy))) {
                       if (getStructName(castSrcSt) == stname) {
                         needVisitDst = true;
                       } else {
@@ -303,7 +296,7 @@ void Algo::ComputeAlias(PAGNode *cur, bool state) {
                     needVisitSrc = true;
                   }
                   if (auto castDstTy = dstCast->getDstNode()->getType()) {
-                    if (auto castDstSt = ifPointToStruct(castDstTy)) {
+                    if (auto castDstSt = ifPointToStruct(fromSVFTypeToLLVMType(castDstTy))) {
                       if (getStructName(castDstSt) == getStructName(sttype)) {
                         needVisitSrc = true;
                       } else {
@@ -346,10 +339,10 @@ void Algo::ComputeAlias(PAGNode *cur, bool state) {
       auto &topItem = HistoryAwareStack.top();
       if (variantGep.find(edge) != variantGep.end()) {
         Prop(edge->getDstNode(), edge, true, nullptr);
-      } else if (gep2byteoffset.find(edge) != gep2byteoffset.end()) {
-        topItem.offset += gep2byteoffset[edge];
+      } else if (auto pos = gep2byteoffset.find(edge); pos != gep2byteoffset.end()) {
+        topItem.offset += pos->second;
         Prop(edge->getDstNode(), edge, true, nullptr);
-        topItem.offset -= gep2byteoffset[edge];
+        topItem.offset -= pos->second;
       }
     }
   }

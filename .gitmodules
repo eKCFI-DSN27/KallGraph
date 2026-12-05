@@ -1,0 +1,4 @@
+[submodule "SVF"]
+	path = SVF
+	url = https://github.com/eKCFI-DSN27/SVF.git
+	branch = ekcfi
